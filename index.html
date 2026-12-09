@@ -65,6 +65,26 @@ textarea::-webkit-scrollbar-track { background: #2d2d2d; border-radius: 4px; }
 <script>
 const SHEET_URL = 'https://script.google.com/macros/s/AKfycbywnU3RfPMbJLpsA_LDBHd_f2OTkGCvIZtAMJ-2MHbJ46AQfuydrqww_pqQGoZWyNnwPw/exec';
 
+// 讀取金鑰只存於指定朗讀電腦的瀏覽器，不寫入 GitHub。
+let ttsReadToken=localStorage.getItem('ttsReadToken')||'';
+function ttsApi(action,data={}){
+  return fetch(SHEET_URL,{
+    method:'POST',
+    cache:'no-store',
+    body:JSON.stringify({...data,action,readToken:ttsReadToken})
+  });
+}
+function requestTtsReadToken(){
+  const value=window.prompt('請輸入朗讀網頁金鑰');
+  if(value===null) return false;
+  ttsReadToken=value.trim();
+  if(ttsReadToken) localStorage.setItem('ttsReadToken',ttsReadToken);
+  else localStorage.removeItem('ttsReadToken');
+  return Boolean(ttsReadToken);
+}
+let ttsAuthPrompted=false;
+
+
 let speechEnabled=false, speechRate=0.8, voices=[], selectedVoice=null;
 let messageQueue=[], reading=false;
 const processedMessageIds=new Set(), queuedIds=new Set();
@@ -275,7 +295,7 @@ async function processQueue(){
 
       // 僅在確實播放完畢後才通知 GAS 標記已讀。
       try{
-        const res=await fetch(SHEET_URL,{method:'POST',body:JSON.stringify({action:'markRead',rows:[msg.row]})});
+        const res=await ttsApi('markRead',{messageIds:[msg.messageId]});
         const json=await res.json().catch(()=>null);
 
         if(res.ok&&json&&json.status==='marked'){
@@ -317,8 +337,20 @@ async function processQueue(){
 /* ===== 輪詢 NEW 訊息 ===== */
 setInterval(async ()=>{
   try{
-    const res=await fetch(SHEET_URL,{cache:'no-store'});
+    const res=await ttsApi('listMessages');
     const data=await res.json();
+    if(data.error==='unauthorized'){
+      ttsReadToken='';
+      localStorage.removeItem('ttsReadToken');
+      statusDot.className='status-dot status-disconnected';
+      statusText.textContent='請輸入朗讀網頁金鑰；如已取消，重新整理後再輸入';
+      if(!ttsAuthPrompted){
+        ttsAuthPrompted=true;
+        requestTtsReadToken();
+      }
+      return;
+    }
+    ttsAuthPrompted=false;
     if(!res.ok||data.error||!Array.isArray(data.messages)){
       statusDot.className='status-dot status-disconnected';
       statusText.textContent='無法取得訊息';
