@@ -111,10 +111,12 @@ function updateQueueCount(){
   queueCountEl.textContent = '待朗讀訊息：' + messageQueue.length;
 }
 
-// 將歷史訊息倒序顯示（最新在上方）並自動滾動到最上方
+// 訊息依時間由舊到新排列（最新在最下方）。
+function chronologicalMessages(items){
+  return [...items].sort((a,b)=>new Date(a.timestamp)-new Date(b.timestamp)||(Number(a.row)||0)-(Number(b.row)||0));
+}
 function renderHistory(items){
-  const reversed = [...items].reverse();
-  textArea.value = reversed.map(msg=>{
+  textArea.value = chronologicalMessages(items).map(msg=>{
     const status = msg.status==='READ'?'✅':'●';
     const dateObj = new Date(msg.timestamp);
     const time = `${dateObj.getFullYear()}/` +
@@ -127,7 +129,7 @@ function renderHistory(items){
     return `[${time}] (${senderName})\n${msg.text} ${status}`;
   }).join('\n\n');
 
-  // 自動滾動到最上方
+  // 自動滾動到最新訊息（最下方）
   textArea.scrollTop = textArea.scrollHeight;
 }
 
@@ -342,7 +344,7 @@ setInterval(async ()=>{
 
     // 每次以訊息 ID 去重，不能只憑最新時間戳記略過未讀訊息。
     renderHistory(data.messages);
-    for(const m of data.messages){
+    for(const m of chronologicalMessages(data.messages)){
       if(m.status!=='NEW') continue;
       const mid=m.messageId||(m.timestamp+'|'+String(m.text||'').slice(0,20));
       if(processedMessageIds.has(mid)||queuedIds.has(mid)) continue;
