@@ -65,18 +65,38 @@ textarea::-webkit-scrollbar-track { background: #2d2d2d; border-radius: 4px; }
 <script>
 const SHEET_URL = 'https://script.google.com/macros/s/AKfycbywnU3RfPMbJLpsA_LDBHd_f2OTkGCvIZtAMJ-2MHbJ46AQfuydrqww_pqQGoZWyNnwPw/exec';
 
-function ttsApi(action,data={}){
-  return fetch(SHEET_URL,{
-    method:'POST',
-    cache:'no-store',
-    body:JSON.stringify({...data,action})
-  });
+async function ttsApi(action,data={},timeoutMs=15000){
+  // GAS can redirect ContentService responses; fetch follows the redirect.
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),timeoutMs);
+  try{
+    return await fetch(SHEET_URL,{
+      method:'POST',
+      cache:'no-store',
+      body:JSON.stringify({...data,action}),
+      signal:controller.signal
+    });
+  }finally{
+    clearTimeout(timeout);
+  }
 }
 
 
 let speechEnabled=false, speechRate=0.8, voices=[], selectedVoice=null;
 let messageQueue=[], reading=false;
 const processedMessageIds=new Set(), queuedIds=new Set();
+// A speech item is "done" only after GAS confirms markRead. Failed acks
+// remain in this separate queue so they can retry WITHOUT speaking again.
+const pendingReadAcks=new Map();
+let ackInFlight=false, ackRetryTimer=null, readAckFailures=0;
+let apiState='checking', voiceIssue='';
+function refreshStatus(){
+  const healthy=apiState==='online';
+  statusDot.className='status-dot '+(healthy?'status-connected':'status-disconnected');
+  const source=healthy?'朗讀資料連線正常':(apiState==='checking'?'朗讀資料檢查中':'朗讀資料連線失敗');
+  const voice=speechEnabled?'語音已啟用':(voiceIssue||'請點擊「啟用語音」');
+  statusText.textContent=source+'；'+voice;
+}
 
 // ===== 群組名稱對照表 =====
 const groupNames = {
@@ -108,7 +128,8 @@ function showToast(msg, timeout=2500){
 }
 
 function updateQueueCount(){
-  queueCountEl.textContent = '待朗讀訊息：' + messageQueue.length;
+  queueCountEl.textContent='待朗讀訊息：'+messageQueue.length+
+    (pendingReadAcks.size?'；已朗讀待回報：'+pendingReadAcks.size:'');
 }
 
 // 訊息依時間由舊到新排列（最新在最下方）。
@@ -185,6 +206,8 @@ function autoStartIfEnabled(){
 let activationAttempt=0, activationTimer=null;
 function enableSpeech(){
   if(speechEnabled) return;
+  voiceIssue='';
+  refreshStatus();
   const attempt=++activationAttempt;
   clearTimeout(activationTimer);
 
@@ -200,10 +223,12 @@ function enableSpeech(){
     speechEnabled=ok;
     enableBtn.style.display=ok?'none':'';
     if(ok){
-      statusText.textContent='已啟用語音，自動朗讀新訊息';
+      voiceIssue='';
+      refreshStatus();
       processQueue();
     }else{
-      statusText.textContent='語音未啟用，請點擊「啟用語音」';
+      voiceIssue='語音未啟用，請點擊「啟用語音」';
+      refreshStatus();
       console.error('語音啟用失敗:',error);
       showToast('無法自動啟用語音，請點擊「啟用語音」',5000);
     }
@@ -255,11 +280,45 @@ const speak=(text)=>new Promise(resolve=>{
   }
 });
 
+/* ===== 已讀回報：失敗時保留並重試，不重讀已播完訊息 ===== */
+function scheduleReadAck(delayMs=0){
+  if(ackRetryTimer!==null) clearTimeout(ackRetryTimer);
+  ackRetryTimer=setTimeout(()=>{
+    ackRetryTimer=null;
+    flushReadAcks();
+  },delayMs);
+}
+async function flushReadAcks(){
+  if(ackInFlight||pendingReadAcks.size===0) return;
+  ackInFlight=true;
+  const ids=Array.from(pendingReadAcks.keys()).slice(0,20);
+  let retryDelay=0;
+  try{
+    const res=await ttsApi('markRead',{messageIds:ids});
+    const json=await res.json();
+    if(!res.ok||!json||json.status!=='marked') throw new Error('markRead_not_confirmed');
+    for(const id of ids){
+      pendingReadAcks.delete(id);
+      queuedIds.delete(id);
+      processedMessageIds.add(id);
+    }
+    readAckFailures=0;
+  }catch(err){
+    console.error('已讀回報未確認：',err);
+    readAckFailures=Math.min(readAckFailures+1,10);
+    retryDelay=Math.min(30000,1000*Math.pow(2,Math.min(readAckFailures,5)));
+    showToast('朗讀完成；已讀回報失敗，將自動重試',4500);
+  }finally{
+    ackInFlight=false;
+    updateQueueCount();
+    if(pendingReadAcks.size) scheduleReadAck(retryDelay);
+  }
+}
+
 /* ===== Queue 處理 ===== */
 async function processQueue(){
   if(reading||!speechEnabled||messageQueue.length===0) return;
   reading=true;
-
   try{
     while(speechEnabled&&messageQueue.length>0){
       messageQueue=messageQueue.filter(msg=>!processedMessageIds.has(msg.messageId));
@@ -270,53 +329,24 @@ async function processQueue(){
       updateQueueCount();
       lastTime.textContent='最後訊息時間：'+new Date(msg.timestamp).toLocaleString();
 
-      // 播放失敗時保留原訊息，等待使用者重新啟用語音。
       if(!msg.spoken){
         const played=await speak(msg.text);
         if(!played){
           messageQueue.unshift(msg);
           speechEnabled=false;
+          voiceIssue='朗讀失敗，請按「啟用語音」重試';
           enableBtn.style.display='';
-          statusText.textContent='朗讀失敗，請點擊「啟用語音」重試';
+          refreshStatus();
           showToast('朗讀未完成，訊息仍保留待讀',5000);
           break;
         }
         msg.spoken=true;
       }
 
-      // 僅在確實播放完畢後才通知 GAS 標記已讀。
-      try{
-        const res=await ttsApi('markRead',{messageIds:[msg.messageId]});
-        const json=await res.json().catch(()=>null);
-
-        if(res.ok&&json&&json.status==='marked'){
-          processedMessageIds.add(msg.messageId);
-          queuedIds.delete(msg.messageId);
-          showToast('已標記為已讀');
-        }else{
-          msg.retries=(msg.retries||0)+1;
-          if(msg.retries<3){
-            messageQueue.push(msg);
-            showToast('標記失敗，稍後重試');
-          }else{
-            queuedIds.delete(msg.messageId);
-            processedMessageIds.add(msg.messageId);
-            showToast('朗讀完成，但標記已讀失敗',5000);
-          }
-        }
-      }catch(err){
-        console.error('POST markRead error:',err);
-        msg.retries=(msg.retries||0)+1;
-        if(msg.retries<3){
-          messageQueue.push(msg);
-          showToast('標記失敗（例外），稍後重試');
-        }else{
-          queuedIds.delete(msg.messageId);
-          processedMessageIds.add(msg.messageId);
-          showToast('朗讀完成，但標記已讀失敗',5000);
-        }
-      }
-
+      // Retain queuedIds until markRead succeeds, so polling cannot requeue.
+      pendingReadAcks.set(msg.messageId,true);
+      scheduleReadAck(0);
+      updateQueueCount();
       await new Promise(r=>setTimeout(r,3000));
     }
   }finally{
@@ -325,28 +355,33 @@ async function processQueue(){
   }
 }
 
-/* ===== 輪詢 NEW 訊息 ===== */
-setInterval(async ()=>{
+/* ===== 輪詢：單一進行中請求，完成後才排下一輪 ===== */
+let pollInFlight=false;
+async function pollMessages(){
+  if(pollInFlight) return;
+  pollInFlight=true;
   try{
     const res=await ttsApi('listMessages');
     const data=await res.json();
     if(!res.ok||data.error||!Array.isArray(data.messages)){
-      statusDot.className='status-dot status-disconnected';
-      statusText.textContent='無法取得訊息';
-      console.error('GET error / 訊息格式不符',data);
-      return;
+      throw new Error('listMessages_invalid_response');
     }
 
-    statusDot.className='status-dot status-connected';
-    statusText.textContent=speechEnabled
-      ? '已連線至 LINE Bot 服務，語音已啟用'
-      : '已連線至 LINE Bot 服務，請點擊「啟用語音」';
-
-    // 每次以訊息 ID 去重，不能只憑最新時間戳記略過未讀訊息。
+    apiState='online';
+    refreshStatus();
     renderHistory(data.messages);
     for(const m of chronologicalMessages(data.messages)){
-      if(m.status!=='NEW') continue;
       const mid=m.messageId||(m.timestamp+'|'+String(m.text||'').slice(0,20));
+      // An independent reader may have acknowledged the same message.
+      if(m.status==='READ'){
+        if(pendingReadAcks.has(mid)){
+          pendingReadAcks.delete(mid);
+          processedMessageIds.add(mid);
+          queuedIds.delete(mid);
+        }
+        continue;
+      }
+      if(m.status!=='NEW') continue;
       if(processedMessageIds.has(mid)||queuedIds.has(mid)) continue;
       messageQueue.push({messageId:mid,text:m.text,timestamp:m.timestamp,row:m.row,retries:0,spoken:false});
       queuedIds.add(mid);
@@ -354,11 +389,15 @@ setInterval(async ()=>{
     updateQueueCount();
     processQueue();
   }catch(err){
-    console.error('輪詢失敗',err);
-    statusDot.className='status-dot status-disconnected';
-    statusText.textContent='服務連線失敗';
+    console.error('朗讀資料輪詢失敗',err);
+    apiState='offline';
+    refreshStatus();
+  }finally{
+    pollInFlight=false;
+    setTimeout(pollMessages,5000);
   }
-},5000); // 5 秒輪詢一次
+}
+pollMessages();
 
 /* ===== UI 按鈕 ===== */
 document.getElementById('reread-btn').addEventListener('click',()=>speak(textArea.value));
